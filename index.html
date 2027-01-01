@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1117"><title>Pocket Chat</title>
+<link rel="manifest" href="manifest.json"><link rel="stylesheet" href="style.css"></head><body>
+<header><b id="me">Pocket Chat</b><span id="status">Offline</span></header>
+<p id="note" role="status"></p>
+<div id="callbar" class="row" hidden><b id="callinfo"></b><button id="answer">Answer</button><button id="hangup">End</button></div>
+<section id="auth">
+  <label>Relay address<input id="relay" inputmode="url"></label>
+  <label>Username<input id="name" maxlength="20" autocapitalize="off"></label>
+  <label>Invite code<input id="invite" maxlength="128" autocapitalize="off"></label>
+  <button id="register">Register</button><button id="login">Log in</button>
+</section>
+<section id="home" hidden>
+  <div class="row"><input id="find" placeholder="Friend’s username" autocapitalize="off"><button id="add">Add</button></div>
+  <div id="friends"></div>
+</section>
+<section id="chat" hidden>
+  <div class="row"><button id="back">Back</button><b id="peer"></b><button id="call">Call</button></div>
+  <div id="log"></div>
+  <div class="row"><input id="text" placeholder="Message" enterkeyhint="send" onkeydown="if(event.key==='Enter')document.getElementById('send').click()"><button id="send">Send</button></div>
+</section>
+<footer><button id="export">Export Account Backup</button><label class="file">Import Account Backup<input id="import" type="file" accept=".json" hidden></label></footer>
+<script src="config.js"></script><script src="crypto.js"></script><script src="voice.js"></script><script src="app.js"></script>
+</body></html>
