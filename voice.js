@@ -32,25 +32,52 @@ function playSamples(samples, rate) {
   const a = speaker(), b = a.createBuffer(1, samples.length, rate), src = a.createBufferSource();
   b.copyToChannel(samples, 0); src.buffer = b; src.connect(a.destination); return src;
 }
-async function startMic(c) {
+let worklet;
+async function capture(onChunk) {
   const a = speaker();
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-  if (call !== c) return stream.getTracks().forEach(t => t.stop());
   const code = "registerProcessor('cap',class extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(640);this.n=0}process(i){const x=i[0][0];if(x)for(const v of x){this.b[this.n++]=v;if(this.n===640){this.port.postMessage(this.b.slice());this.n=0}}return true}})";
-  await a.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "text/javascript" }))).catch(e => { if (!/already/.test(e.message)) throw e; });
+  worklet ||= a.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+  await worklet;
   const source = a.createMediaStreamSource(stream), node = new AudioWorkletNode(a, "cap");
   source.connect(node); node.connect(a.destination);
+  node.port.onmessage = e => onChunk(e.data);
+  return () => { node.port.onmessage = null; source.disconnect(); node.disconnect(); stream.getTracks().forEach(t => t.stop()); };
+}
+async function startMic(c) {
   const state = { pcm: 0, index: 0 };
   let chain = Promise.resolve();
-  node.port.onmessage = e => {
+  const stop = await capture(pcm => {
     if (call !== c || c.state !== "active" || !c.session) return;
-    const frame = encodeFrame(state, e.data), seq = ++c.seq;
+    const frame = encodeFrame(state, c.muted ? new Float32Array(640) : pcm), seq = ++c.seq;
     chain = chain.then(async () => {
       const data = await gcm(true, await directionKey(c, true, seq), 34, S.uid, c.peer, c.id, frame, seq);
       if (call === c) send(34, 11, c.peer, c.id, seq, 0, "", data);
     }).catch(x => note(x.message));
-  };
-  mic = { stop() { node.port.onmessage = null; source.disconnect(); node.disconnect(); stream.getTracks().forEach(t => t.stop()); } };
+  });
+  if (call !== c) return stop();
+  mic = { stop };
+}
+const recordings = new Map();
+let upload = null;
+async function sendVoice(peer, m, key, envelope, epochUsed) {
+  const bytes = recordings.get(m.local), total = Math.ceil(bytes.length / 1296);
+  const job = upload = { local: m.local, acked: 0, wake() {}, error: null };
+  for (let next = 0; job.acked < total;) {
+    while (next < total && next - job.acked < 4) {
+      const index = (next | (next === total - 1 ? 0x80000000 : 0)) >>> 0;
+      send(33, 8, peer, next, m.local, 0, "", await gcm(true, key, 72, S.uid, peer, m.local, bytes.slice(next * 1296, (next + 1) * 1296), index));
+      next++;
+    }
+    await new Promise((done, fail) => {
+      const t = setTimeout(() => fail(new Error("Voice upload timed out")), 15000);
+      job.wake = () => { clearTimeout(t); job.error ? fail(new Error(job.error)) : done(); };
+    });
+    note("Sending voice " + Math.round(job.acked / total * 100) + "%");
+  }
+  const summary = await gcm(true, key, 8, S.uid, peer, m.local, te.encode(String(Math.ceil(bytes.length / 16200))));
+  send(K.OK, 8, peer, 0, m.local, epochUsed, "", cat(envelope, summary));
+  note("");
 }
 async function directionKey(c, sending, seq) {
   const block = Math.floor((seq & 0xffffff) / 1500), slot = sending ? "tx" : "rx";
@@ -59,20 +86,26 @@ async function directionKey(c, sending, seq) {
 }
 const helloMac = (c, from, to, point) => hmac(c.friend, cat(u32(0x37364350, from, to, c.id), point));
 
-let ringTimer = null;
+let ringTimer = null, ringAudio = null;
+const TONES = { classic: [880, 1175, 880, 1175], chime: [523, 659, 784, 1047], pulse: [440, 440, 440, 440] };
 function tone() {
   const a = speaker();
-  for (const [at, hz] of [[0, 880], [0.2, 1175], [0.4, 880], [0.6, 1175]]) {
+  (TONES[S.ring] || TONES.classic).forEach((hz, i) => {
     const o = a.createOscillator(), g = a.createGain();
     o.frequency.value = hz; g.gain.value = 0.5; o.connect(g); g.connect(a.destination);
-    o.start(a.currentTime + at); o.stop(a.currentTime + at + 0.18);
-  }
+    o.start(a.currentTime + i * 0.22); o.stop(a.currentTime + i * 0.22 + 0.19);
+  });
   navigator.vibrate?.([600, 200, 600]);
 }
+function startRing() {
+  if (ringTimer || ringAudio) return;
+  const own = S.ring === "custom" && localStorage.getItem("pc-ring");
+  if (own) { ringAudio = new Audio(own); ringAudio.loop = true; ringAudio.play().catch(() => {}); navigator.vibrate?.([600, 200, 600]); }
+  else { tone(); ringTimer = setInterval(tone, 2000); }
+}
+function stopRing() { clearInterval(ringTimer); ringTimer = null; ringAudio?.pause(); ringAudio = null; navigator.vibrate?.(0); }
 function renderCall() {
-  const ringing = call?.state === "incoming";
-  if (ringing && !ringTimer) { tone(); ringTimer = setInterval(tone, 2000); }
-  if (!ringing && ringTimer) { clearInterval(ringTimer); ringTimer = null; navigator.vibrate?.(0); }
+  if (call?.state === "incoming") startRing(); else if (ringTimer || ringAudio) stopRing();
   const el = id => document.getElementById(id);
   el("callbar").hidden = !call;
   if (!call) return;
@@ -83,6 +116,7 @@ function endCall(tell) {
   if (!call) return;
   if (tell) send(K.OK, OP.END, call.peer, call.id);
   call = null; mic?.stop(); mic = null; playAt = 0; renderCall();
+  if (document.hidden) setTimeout(() => document.dispatchEvent(new Event("visibilitychange")), 300);
 }
 async function answerOrStart(c, command) {
   try { await startMic(c); if (call === c) send(K.OK, command, c.peer, c.id, 0, command === 11 ? 67 : 0); }
@@ -114,6 +148,8 @@ async function callState(p) {
 }
 // Returns true when the packet belongs to calls or voice downloads
 async function voicePacket(p) {
+  if (p.kind === 33) { if (upload?.local === p.local) { upload.acked++; upload.wake(); } return true; }
+  if (p.kind === K.ERROR && p.op === 8 && upload?.local === p.local) { upload.error = td.decode(p.data); upload.wake(); }
   if (p.kind >= 11 && p.kind <= 14) await callState(p);
   else if (p.kind === 15 || p.kind === 16) {
     if (p.kind === 16) note("Missed call from " + p.name);

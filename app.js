@@ -48,14 +48,14 @@ function pushId() {
 }
 async function enableNotifications() {
   try {
-    if (!confirm("To notify you while the app is closed, your Cloudflare Worker will store your account signing key. It cannot read messages, but it can act as your account. Continue?")) return;
+    if (!S.push && !confirm("To notify you while the app is closed, your Cloudflare Worker will store your account signing key. It cannot read messages, but it can act as your account. Continue?")) return;
     if (await Notification.requestPermission() !== "granted") throw new Error("Notifications are blocked in Chrome settings");
     await navigator.serviceWorker.register("sw.js?relay=" + encodeURIComponent(S.relay) + "&id=" + pushId());
     const reg = await navigator.serviceWorker.ready;
     const key = await (await fetch(S.relay + "/push/key?id=" + pushId())).text();
     await (await reg.pushManager.getSubscription())?.unsubscribe();
     const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(key.replace(/-/g, "+").replace(/_/g, "/")) });
-    const r = await fetch(S.relay + "/push/on?id=" + pushId(), { method: "POST", body: JSON.stringify({ sub: sub.endpoint, sign: S.sign, pub: [...keys.pub] }) });
+    const r = await fetch(S.relay + "/push/on?id=" + pushId(), { method: "POST", body: JSON.stringify({ sub: sub.endpoint, sign: S.sign, pub: [...keys.pub], repeats: S.repeats || 8 }) });
     if (!r.ok) throw new Error(await r.text());
     S.push = true; save(); render(); note("Notifications are on");
   } catch (x) { note(x.message); }
@@ -70,7 +70,7 @@ async function connect() {
     ws = new WebSocket(S.relay.replace(/^http/, "ws") + "/cardputer/live?id=" + pushId(), ["pocket", token]);
     ws.binaryType = "arraybuffer";
     ws.onmessage = e => { const s = ws; queue = queue.then(() => s === ws && handle(new Uint8Array(e.data))).catch(x => { note(x.message || "Could not process a packet"); s.close(); }); };
-    ws.onclose = () => { ready = false; endCall(false); clearInterval(pulse); reconnect(); };
+    ws.onclose = e => { ready = false; endCall(false); clearInterval(pulse); if (e.code === 4000) { status("Open elsewhere"); return; } note("Connection lost, retrying"); reconnect(); };
     ws.onopen = () => { clearInterval(pulse); pulse = setInterval(() => send(K.PULSE, 0), 20000); };
   } catch (x) { note(x.message); reconnect(); }
 }
@@ -89,7 +89,7 @@ async function onReady(p) {
   publishing = false;
   if (!epoch) return;
   ready = true; retry = 1000; status("Online", true); note("");
-  for (const [id, c] of Object.entries(S.contacts)) for (const m of c.msgs) if (m.own && m.state === "sending") send(K.KEY, OP.TEXT, +id, 0, m.local, 67);
+  for (const [id, c] of Object.entries(S.contacts)) for (const m of c.msgs) if (m.own && !m.voice && m.state === "sending") send(K.KEY, OP.TEXT, +id, 0, m.local, 67);
 }
 function contact(id, name, pubBytes) {
   const pub = b64(pubBytes), c = S.contacts[id] || (S.contacts[id] = { msgs: [], pub });
@@ -105,9 +105,10 @@ async function onKey(p) {
   const pub = p.data.slice(0, 130), point = p.data.slice(130, 195);
   contact(p.peer, p.name, pub);
   if (!await verifyDER(pub.slice(0, 65), p.data.slice(195), inboxBinding(p.peer, p.aux, point))) throw new Error("Could not verify contact");
-  const friend = await friendKey(keys, S.uid, p.peer, pub), e = await newInboxPair();
-  const key = await messageKey(e.priv, point, friend, OP.TEXT, S.uid, p.peer, m.local, p.aux);
-  const wrap = await gcm(true, keys.hist, 192 + OP.TEXT, S.uid, p.peer, m.local, key);
+  const friend = await friendKey(keys, S.uid, p.peer, pub), e = await newInboxPair(), op = p.op;
+  const key = await messageKey(e.priv, point, friend, op, S.uid, p.peer, m.local, p.aux);
+  const wrap = await gcm(true, keys.hist, 192 + op, S.uid, p.peer, m.local, key);
+  if (m.voice) { sendVoice(p.peer, m, key, cat(e.point, wrap), p.aux).catch(x => { m.state = "failed"; note(x.message); save(); render(); }); return; }
   const body = await gcm(true, key, OP.TEXT, S.uid, p.peer, m.local, te.encode(m.text));
   send(K.OK, OP.TEXT, p.peer, 0, m.local, p.aux, "", cat(e.point, wrap, body));
 }
@@ -162,12 +163,12 @@ async function handle(a) {
   else if (p.kind === K.FOUND) {
     if (!p.peer) note("No user with that name");
     else { contact(p.peer, p.name, p.data); send(K.OK, OP.REQUEST, p.peer); }
-  } else if (p.kind === K.OK && p.op === OP.TEXT) {
+  } else if (p.kind === K.OK && (p.op === OP.TEXT || p.op === 8)) {
     const m = findMsg(p.peer, x => x.own && x.local === p.local);
     if (m) { m.mid = p.id; if (m.state === "sending") m.state = "sent"; }
   } else if (p.kind === K.ERROR) {
-    const text = td.decode(p.data), m = p.op === OP.TEXT && findMsg(p.peer, x => x.own && x.local === p.local);
-    if (m && text === "Retrying delivery") setTimeout(() => send(K.KEY, OP.TEXT, p.peer, 0, m.local, 67), 1500);
+    const text = td.decode(p.data), m = (p.op === OP.TEXT || p.op === 8) && findMsg(p.peer, x => x.own && x.local === p.local);
+    if (m && !m.voice && text === "Retrying delivery") setTimeout(() => send(K.KEY, OP.TEXT, p.peer, 0, m.local, 67), 1500);
     else { if (m) m.state = "failed"; note(text); }
   } else await apply(p);
   save(); render();
@@ -178,7 +179,6 @@ function render() {
   const inside = !!S.uid, c = S.contacts[current];
   $("auth").hidden = inside; $("home").hidden = !inside || !!c; $("chat").hidden = !c;
   $("me").textContent = S.name || "Pocket Chat";
-  $("notify").hidden = !inside || !!c || !!S.push;
   if (!inside) return;
   $("friends").replaceChildren(...Object.entries(S.contacts).filter(([, f]) => f.state && f.state !== "removed").map(([id, f]) => {
     const row = document.createElement("div"); row.className = "row";
@@ -192,6 +192,8 @@ function render() {
   $("peer").textContent = c.name;
   $("log").replaceChildren(...c.msgs.slice().sort((a, b) => a.at - b.at).map(m => {
     const d = document.createElement("div"); d.className = "msg" + (m.own ? " own" : ""); d.textContent = m.text;
+    const pic = /^\[photo\] ([0-9a-f]{32}) ([A-Za-z0-9+/=]{44})$/.exec(m.text);
+    if (pic) { d.textContent = ""; const img = new Image(); img.alt = "Photo"; img.onload = () => { $("log").scrollTop = $("log").scrollHeight; }; photo(pic[1], pic[2]).then(u => { img.src = u; }, x => { img.alt = x.message; }); d.append(img); }
     const s = document.createElement("small"); s.textContent = new Date(m.at * 1000).toLocaleString() + (m.own ? " · " + m.state : ""); d.append(s); if (m.voice && m.mid) d.prepend(button("▶ Play ", () => playVoice(+current, m))); return d;
   }));
   $("log").scrollTop = $("log").scrollHeight;
@@ -201,7 +203,7 @@ function render() {
 async function start() {
   if (!S.sign) return;
   keys = await hydrate(S);
-  if (S.uid) navigator.locks.request("pocket-live", () => { connect(); return new Promise(() => {}); });
+  if (S.uid) connect();
 }
 async function auth(register) {
   try {
@@ -229,14 +231,16 @@ $("call").onclick = startCall;
 $("answer").onclick = answerCall;
 $("hangup").onclick = () => endCall(true);
 $("back").onclick = () => { current = 0; render(); };
-$("send").onclick = () => {
-  const text = $("text").value.trim(), c = S.contacts[current];
-  if (!text || !c) return;
-  if (te.encode(text).length > 480) return note("Message is over 480 bytes");
+function sendText(peer, text) {
+  const c = S.contacts[peer];
+  if (!text || !c) return false;
+  if (te.encode(text).length > 480) { note("Message is over 480 bytes"); return false; }
   const m = { local: new DataView(rand(4).buffer).getUint32(0) || 1, own: true, text, at: Math.floor(Date.now() / 1000), state: "sending" };
-  c.msgs.push(m); save(); $("text").value = ""; render();
-  if (ready) send(K.KEY, OP.TEXT, +current, 0, m.local, 67);
-};
+  c.msgs.push(m); save(); render();
+  if (ready) send(K.KEY, OP.TEXT, peer, 0, m.local, 67);
+  return true;
+}
+$("send").onclick = () => { if (sendText(+current, $("text").value.trim())) $("text").value = ""; };
 $("export").onclick = () => {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(S)], { type: "application/json" }));
