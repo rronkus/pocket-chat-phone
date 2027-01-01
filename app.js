@@ -6,7 +6,8 @@ const K = { OK: 0, ERROR: 1, PROFILE: 2, FRIEND: 3, FOUND: 4, INCOMING: 5, OUTGO
 let S = JSON.parse(localStorage.getItem("pc") || "null") || { relay: window.RELAY_URL, contacts: {} };
 let keys, ws, inbox, epoch = 0, ready = false, publishing = false, current = 0, retry = 1000, timer, pulse, queue = Promise.resolve();
 const save = () => localStorage.setItem("pc", JSON.stringify(S));
-const note = t => { $("note").textContent = t; };
+let noteTimer;
+const note = t => { $("note").textContent = t; clearTimeout(noteTimer); if (t) noteTimer = setTimeout(() => { $("note").textContent = ""; }, 8000); };
 const status = (t, on) => { $("status").textContent = t; $("status").className = on ? "on" : ""; };
 
 function pack(kind, op, peer = 0, id = 0, local = 0, aux = 0, name = "", data = new Uint8Array()) {
@@ -41,13 +42,32 @@ async function signin(register, name = "", invite = "") {
   S.uid = p.peer; S.name = p.name; save();
   return td.decode(p.data);
 }
+function pushId() {
+  if (!S.pushId) { S.pushId = Array.from(rand(16), b => b.toString(16).padStart(2, "0")).join(""); save(); }
+  return S.pushId;
+}
+async function enableNotifications() {
+  try {
+    if (!confirm("To notify you while the app is closed, your Cloudflare Worker will store your account signing key. It cannot read messages, but it can act as your account. Continue?")) return;
+    if (await Notification.requestPermission() !== "granted") throw new Error("Notifications are blocked in Chrome settings");
+    await navigator.serviceWorker.register("sw.js?relay=" + encodeURIComponent(S.relay) + "&id=" + pushId());
+    const reg = await navigator.serviceWorker.ready;
+    const key = await (await fetch(S.relay + "/push/key?id=" + pushId())).text();
+    await (await reg.pushManager.getSubscription())?.unsubscribe();
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(key.replace(/-/g, "+").replace(/_/g, "/")) });
+    const r = await fetch(S.relay + "/push/on?id=" + pushId(), { method: "POST", body: JSON.stringify({ sub: sub.endpoint, sign: S.sign, pub: [...keys.pub] }) });
+    if (!r.ok) throw new Error(await r.text());
+    S.push = true; save(); render(); note("Notifications are on");
+  } catch (x) { note(x.message); }
+}
 async function connect() {
   clearTimeout(timer);
   if (ws) { ws.onclose = null; endCall(false); ws.close(); }
   ready = false; epoch = 0; publishing = false; status("Connecting");
   try {
     const token = await signin(false);
-    ws = new WebSocket(S.relay.replace(/^http/, "ws") + "/cardputer/live", ["pocket", token]);
+    if (S.push && document.hidden && !call) return;
+    ws = new WebSocket(S.relay.replace(/^http/, "ws") + "/cardputer/live?id=" + pushId(), ["pocket", token]);
     ws.binaryType = "arraybuffer";
     ws.onmessage = e => { const s = ws; queue = queue.then(() => s === ws && handle(new Uint8Array(e.data))).catch(x => { note(x.message || "Could not process a packet"); s.close(); }); };
     ws.onclose = () => { ready = false; endCall(false); clearInterval(pulse); reconnect(); };
@@ -158,6 +178,7 @@ function render() {
   const inside = !!S.uid, c = S.contacts[current];
   $("auth").hidden = inside; $("home").hidden = !inside || !!c; $("chat").hidden = !c;
   $("me").textContent = S.name || "Pocket Chat";
+  $("notify").hidden = !inside || !!c || !!S.push;
   if (!inside) return;
   $("friends").replaceChildren(...Object.entries(S.contacts).filter(([, f]) => f.state && f.state !== "removed").map(([id, f]) => {
     const row = document.createElement("div"); row.className = "row";
@@ -202,6 +223,8 @@ $("relay").value = S.relay || window.RELAY_URL;
 $("register").onclick = () => auth(true);
 $("login").onclick = () => auth(false);
 $("add").onclick = () => { if (!ready) return note("Not connected yet"); send(K.OK, OP.SEARCH, 0, 0, 0, 0, $("find").value.trim()); $("find").value = ""; };
+$("notify").onclick = enableNotifications;
+document.addEventListener("pointerdown", () => speaker(), { once: true });
 $("call").onclick = startCall;
 $("answer").onclick = answerCall;
 $("hangup").onclick = () => endCall(true);
@@ -228,5 +251,5 @@ $("import").onchange = async e => {
     S = data; save(); location.reload();
   } catch (x) { note(x.message); }
 };
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { render(); if (S.uid && keys && (!ws || ws.readyState > 1)) connect(); } });
+document.addEventListener("visibilitychange", () => { if (document.hidden && S.push && !call && ws) { ws.onclose = null; ws.close(); ws = null; ready = false; clearTimeout(timer); clearInterval(pulse); status("Offline"); return; } if (!document.hidden) { render(); if (S.uid && keys && (!ws || ws.readyState > 1)) connect(); } });
 render(); start().catch(x => note(x.message));

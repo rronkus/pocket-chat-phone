@@ -59,7 +59,20 @@ async function directionKey(c, sending, seq) {
 }
 const helloMac = (c, from, to, point) => hmac(c.friend, cat(u32(0x37364350, from, to, c.id), point));
 
+let ringTimer = null;
+function tone() {
+  const a = speaker();
+  for (const [at, hz] of [[0, 880], [0.2, 1175], [0.4, 880], [0.6, 1175]]) {
+    const o = a.createOscillator(), g = a.createGain();
+    o.frequency.value = hz; g.gain.value = 0.5; o.connect(g); g.connect(a.destination);
+    o.start(a.currentTime + at); o.stop(a.currentTime + at + 0.18);
+  }
+  navigator.vibrate?.([600, 200, 600]);
+}
 function renderCall() {
+  const ringing = call?.state === "incoming";
+  if (ringing && !ringTimer) { tone(); ringTimer = setInterval(tone, 2000); }
+  if (!ringing && ringTimer) { clearInterval(ringTimer); ringTimer = null; navigator.vibrate?.(0); }
   const el = id => document.getElementById(id);
   el("callbar").hidden = !call;
   if (!call) return;
@@ -85,7 +98,7 @@ async function callState(p) {
   const incoming = p.kind === 12;
   if (!call) {
     if (!incoming) return send(K.OK, OP.END, p.peer, p.id);
-    call = { peer: p.peer, id: 0, seq: 0, state: "incoming" }; navigator.vibrate?.([500, 300, 500]);
+    call = { peer: p.peer, id: 0, seq: 0, state: "incoming" };
   }
   const c = call;
   if (c.peer !== p.peer) return;
@@ -126,6 +139,7 @@ async function voicePacket(p) {
     } catch { /* a damaged audio frame is dropped */ }
   } else if (p.kind === 18) { if (waiter?.mid === p.id) waiter.done(p); }
   else if (p.kind === K.ERROR && p.op === 15) waiter?.fail(new Error(td.decode(p.data)));
+  else if (p.kind === K.ERROR && p.op === 12) return true;
   else if (p.kind === K.ERROR && p.op >= 11 && p.op <= 14) { note(td.decode(p.data)); endCall(false); }
   else return p.kind === K.OK && p.op >= 11 && p.op <= 14;
   return true;
