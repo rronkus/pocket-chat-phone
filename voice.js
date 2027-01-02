@@ -113,7 +113,7 @@ function renderCall() {
   if (!call) return;
   el("callinfo").textContent = (S.contacts[call.peer]?.name || "") + ": " + call.state;
   el("answer").hidden = call.state !== "incoming";
-  el("calllock").textContent = passes()[call.peer] ? "🔒 Passphrase-locked call" : "🔓 Standard encryption only";
+  el("calllock").textContent = passes()[call.peer] ? "🔒 Extra-locked call" : "🔓 Standard encryption only";
 }
 function endCall(tell) {
   if (!call) return;
@@ -177,7 +177,7 @@ async function voicePacket(p) {
       // mode 0x57 is the device's weak-link mode: the same 640 samples cover 30 ms
       const src = playSamples(decodeFrame(frame), frame[3] === 0x57 ? 64000 / 3 : 32000);
       src.start(playAt); playAt += src.buffer.duration;
-    } catch { if (!c.heard && ++c.bad === 25) note(c.locked ? "Passphrase mismatch: cannot decrypt this call" : "Cannot decrypt: the other side may have a passphrase set"); }
+    } catch { if (!c.heard && ++c.bad === 25) note(c.locked ? "Key mismatch: cannot decrypt this call" : "Cannot decrypt: the other side may have the extra key set"); }
   } else if (p.kind === 18) { if (waiter?.mid === p.id) waiter.done(p); }
   else if (p.kind === K.ERROR && p.op === 15) waiter?.fail(new Error(td.decode(p.data)));
   else if (p.kind === K.ERROR && p.op === 12) return true;
@@ -211,11 +211,11 @@ async function playVoice(peer, m) {
         const locked = await mixKey(pass, key);
         try { parts.push(await open(locked)); key = locked; m.locked = true; continue; } catch { m.locked = false; }
       }
-      parts.push(await open(key).catch(() => { throw new Error("Cannot decrypt this audio: check the secret passphrase"); }));
+      parts.push(await open(key).catch(() => { throw new Error("Cannot decrypt this audio: check the pairing key"); }));
     }
     const bytes = cat(...parts), samples = new Float32Array(bytes.length / 324 * 640);
     for (let i = 0; i < bytes.length / 324; i++) samples.set(decodeFrame(bytes.subarray(i * 324, i * 324 + 324)), i * 640);
-    playSamples(samples, 32000).start(); note(m.locked ? "" : "This voice note was not passphrase-locked"); save(); render();
+    playSamples(samples, 32000).start(); note(m.locked ? "" : "This voice note was not extra-locked"); save(); render();
   } catch (x) { note(x.message); }
   finally { waiter = null; }
 }

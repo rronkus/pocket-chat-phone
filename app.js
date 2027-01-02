@@ -194,9 +194,8 @@ function render() {
   }));
   if (!c) return;
   $("peer").textContent = (passes()[current] ? "🔒 " : "🔓 ") + c.name;
-  $("pass").placeholder = passes()[current] ? "Secret passphrase is set" : "Secret passphrase (8+ characters)";
-  $("unset").hidden = !passes()[current];
-  $("badge").textContent = passes()[current] ? "🔒 Zero-knowledge lock: text, voice and calls" : "🔓 Passphrase lock off";
+
+  $("badge").textContent = passes()[current] ? "🔒 Extra lock on: text, voice and calls" : "🔓 Extra lock off: open your pairing link";
   $("log").replaceChildren(...c.msgs.slice().sort((a, b) => a.at - b.at).map(m => {
     const d = document.createElement("div"); d.className = "msg" + (m.own ? " own" : ""); d.textContent = m.text;
     const pic = /^\[photo\] ([0-9a-f]{32}) ([A-Za-z0-9+/=]{44})$/.exec(m.text);
@@ -210,7 +209,11 @@ function render() {
 async function start() {
   if (!S.sign) return;
   keys = await hydrate(S);
-  for (const pass of Object.values(passes())) { audioKey(pass); customSeal(pass, "x"); }
+  if (secretKey()) {
+    audioKey(secretKey()); customSeal(secretKey(), "x");
+    for (const c of Object.values(S.contacts)) for (const m of c.msgs) if (!m.own && m.wire && !m.locked) await unlock(m, secretKey());
+    save(); render();
+  }
   if (S.uid) connect();
 }
 async function auth(register) {
@@ -235,28 +238,19 @@ $("login").onclick = () => auth(false);
 $("add").onclick = () => { if (!ready) return note("Not connected yet"); send(K.OK, OP.SEARCH, 0, 0, 0, 0, $("find").value.trim()); $("find").value = ""; };
 $("notify").onclick = enableNotifications;
 document.addEventListener("pointerdown", () => speaker(), { once: true });
-$("lock").onclick = async () => {
-  const value = $("pass").value;
-  if (value.length < 8 || te.encode(value).length > 64) return note("Use 8 to 64 characters");
-  $("pass").value = ""; await setPass(current, value); note("Text, photos, voice notes and calls in this chat are now passphrase-locked");
-};
-$("unset").onclick = () => { if (confirm("Remove the passphrase? New messages will not be double encrypted.")) setPass(current, ""); };
 $("call").onclick = startCall;
 $("answer").onclick = answerCall;
 $("hangup").onclick = () => endCall(true);
 $("back").onclick = () => { current = 0; render(); };
-const passes = () => JSON.parse(localStorage.getItem("pc-pass") || "{}");
-const LOCKED = "🔒 Locked message: enter the secret passphrase";
+const paired = /^#key=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+if (paired) { localStorage.setItem("pc-key", paired[1]); history.replaceState(null, "", location.pathname); }
+addEventListener("hashchange", () => { if (location.hash.startsWith("#key=")) location.reload(); });
+const secretKey = () => localStorage.getItem("pc-key") || "";
+const passes = () => new Proxy({}, { get: () => secretKey() });
+const LOCKED = "🔒 Locked message: open your pairing link";
 async function unlock(m, pass) {
   if (!pass) return;
-  try { m.text = await customOpen(pass, m.wire); m.locked = true; } catch { m.text = "🔒 Wrong secret passphrase"; }
-}
-async function setPass(peer, pass) {
-  const all = passes();
-  if (pass) { all[peer] = pass; await Promise.all([audioKey(pass), customSeal(pass, "x")]); } else delete all[peer];
-  localStorage.setItem("pc-pass", JSON.stringify(all));
-  for (const m of S.contacts[peer].msgs) if (!m.own && m.wire && !m.locked) await unlock(m, pass);
-  save(); render();
+  try { m.text = await customOpen(pass, m.wire); m.locked = true; } catch { m.text = "🔒 Wrong key"; }
 }
 async function sendText(peer, text) {
   const c = S.contacts[peer];
