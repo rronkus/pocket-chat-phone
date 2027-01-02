@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="theme-color" content="#0b0f17"><title>Pocket Chat</title>
-<link rel="manifest" href="manifest.json"><link rel="stylesheet" href="style.css?v=4f197ef9"></head><body>
+<link rel="manifest" href="manifest.json"><link rel="stylesheet" href="style.css?v=34c44b17"></head><body>
 <header><b id="me">Pocket Chat</b><span id="status">Offline</span><button id="gear" aria-label="Settings">⚙</button></header>
 <p id="note" role="status"></p>
 <section id="auth">
@@ -16,11 +16,13 @@
 </section>
 <section id="chat" hidden>
   <div class="row bar"><button id="back" aria-label="Back">‹</button><b id="peer"></b><button id="call">📞 Call</button></div>
+  <div class="row"><input id="pass" type="password" autocomplete="off"><button id="lock">🔒 Set</button><button id="unset" hidden>Remove</button></div>
+  <small id="badge"></small>
   <div id="log"></div>
   <div class="row"><label class="icon" aria-label="Send photo">📷<input id="photo" type="file" accept="image/*" hidden></label>
     <input id="text" placeholder="Message" enterkeyhint="send"><button id="mic" aria-label="Record voice message">🎤</button><button id="send" class="primary">➤</button></div>
 </section>
-<div id="callbar" hidden><b id="callinfo"></b><span id="calltime"></span>
+<div id="callbar" hidden><b id="callinfo"></b><span id="calltime"></span><small id="calllock"></small>
   <div class="row"><button id="mute">Mute</button><button id="answer" class="go">Answer</button><button id="hangup" class="stop">End</button></div></div>
 <dialog id="settings"><h3>Settings</h3>
   <label>Ringtone (while the app is open)<select id="ring"><option value="classic">Classic</option><option value="chime">Chime</option><option value="pulse">Pulse</option><option value="custom">My own sound</option></select></label>
@@ -31,5 +33,5 @@
   <button id="export">Export Account Backup</button><label class="file">Import Account Backup<input id="import" type="file" accept=".json" hidden></label>
   <button id="close" class="primary">Done</button>
 </dialog>
-<script src="config.js?v=4f197ef9"></script><script src="crypto.js?v=4f197ef9"></script><script src="voice.js?v=4f197ef9"></script><script src="app.js?v=4f197ef9"></script><script src="extra.js?v=4f197ef9"></script>
+<script src="config.js?v=34c44b17"></script><script src="crypto.js?v=34c44b17"></script><script src="voice.js?v=34c44b17"></script><script src="app.js?v=34c44b17"></script><script src="extra.js?v=34c44b17"></script>
 </body></html>

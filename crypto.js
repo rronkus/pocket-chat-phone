@@ -57,11 +57,44 @@ async function messageKey(priv, point, friend, op, from, to, local, epoch) {
   return hmac(prk, cat(u32(0x37365350, op, from, to, local, epoch), Uint8Array.of(1)));
 }
 // Device layout is iv(12) | tag(16) | ciphertext
-async function gcm(seal, key, type, from, to, local, data, index = 0) {
+async function gcm(seal, key, type, from, to, local, data, index = 0, nonce = null) {
   const k = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt", "decrypt"]);
-  const iv = seal ? rand(12) : data.slice(0, 12);
+  const iv = seal ? nonce || rand(12) : data.slice(0, 12);
   const p = { name: "AES-GCM", iv, additionalData: u32(type, from, to, local, index), tagLength: 128 };
   if (seal) { const o = new Uint8Array(await crypto.subtle.encrypt(p, k, data)); return cat(iv, o.slice(-16), o.slice(0, -16)); }
   return new Uint8Array(await crypto.subtle.decrypt(p, k, cat(data.slice(28), data.slice(12, 28))));
 }
+// CUSTOM1 layer: PBKDF2-HMAC-SHA256 (100000) + AES-256-GCM, base64(salt16 | iv12 | ciphertext | tag16)
+const derived = new Map(), sendSalts = new Map();
+async function customKey(pass, salt) {
+  const id = pass + "\n" + b64(salt);
+  if (!derived.has(id)) {
+    const base = await crypto.subtle.importKey("raw", te.encode(pass), "PBKDF2", false, ["deriveKey"]);
+    derived.set(id, await crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 100000 }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]));
+  }
+  return derived.get(id);
+}
+async function customSeal(pass, text) {
+  if (!sendSalts.has(pass)) sendSalts.set(pass, rand(16));
+  const salt = sendSalts.get(pass), iv = rand(12);
+  const out = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await customKey(pass, salt), te.encode(text));
+  return "CUSTOM1:" + b64(cat(salt, iv, new Uint8Array(out)));
+}
+async function customOpen(pass, wire) {
+  const raw = unb64(wire.slice(8));
+  const out = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(16, 28) }, await customKey(pass, raw.slice(0, 16)), raw.slice(28));
+  return td.decode(out);
+}
+// Voice and calls: the pairwise AES key is replaced by HMAC(passphrase audio key, pairwise key).
+// The audio key is derived once per passphrase and cached as a CryptoKey.
+const audioKeys = new Map();
+function audioKey(pass) {
+  if (!audioKeys.has(pass)) audioKeys.set(pass, (async () => {
+    const base = await crypto.subtle.importKey("raw", te.encode(pass), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: te.encode("PocketOS audio 1"), iterations: 100000 }, base, 256);
+    return crypto.subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  })());
+  return audioKeys.get(pass);
+}
+const mixKey = async (pass, key) => pass ? new Uint8Array(await crypto.subtle.sign("HMAC", await audioKey(pass), key)) : key;
 const inboxBinding = (uid, epoch, point) => cat(te.encode("PocketOS inbox 67"), u32(uid, epoch), point);

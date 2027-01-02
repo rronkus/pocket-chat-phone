@@ -109,7 +109,7 @@ async function onKey(p) {
   const key = await messageKey(e.priv, point, friend, op, S.uid, p.peer, m.local, p.aux);
   const wrap = await gcm(true, keys.hist, 192 + op, S.uid, p.peer, m.local, key);
   if (m.voice) { sendVoice(p.peer, m, key, cat(e.point, wrap), p.aux).catch(x => { m.state = "failed"; note(x.message); save(); render(); }); return; }
-  const body = await gcm(true, key, OP.TEXT, S.uid, p.peer, m.local, te.encode(m.text));
+  const body = await gcm(true, key, OP.TEXT, S.uid, p.peer, m.local, te.encode(m.wire || m.text));
   send(K.OK, OP.TEXT, p.peer, 0, m.local, p.aux, "", cat(e.point, wrap, body));
 }
 async function openEnvelope(flag, op, from, to, local, friend, rest) {
@@ -135,7 +135,11 @@ async function onMessage(p) {
     text = td.decode(await gcm(false, e.key, p.op, from, to, p.local, e.rest));
     if (p.op !== OP.TEXT) text = "Voice message (" + text + " s)";
   } catch { throw new Error("Unreadable message from " + p.name + ". Did you restore an old backup?"); }
-  if (!c.msgs.some(m => m.mid === p.id)) c.msgs.push({ mid: p.id, local: p.local, own: !!own, text, voice: p.op !== OP.TEXT, at: p.stamp, state: own ? "sent" : "new" });
+  if (!c.msgs.some(m => m.mid === p.id)) {
+    const m = { mid: p.id, local: p.local, own: !!own, text, voice: p.op !== OP.TEXT, at: p.stamp, state: own ? "sent" : "new" };
+    if (p.op === OP.TEXT && text.startsWith("CUSTOM1:")) { m.wire = text; m.text = LOCKED; await unlock(m, passes()[p.peer]); }
+    c.msgs.push(m);
+  }
   return wrap;
 }
 async function apply(p) {
@@ -189,12 +193,15 @@ function render() {
     return row;
   }));
   if (!c) return;
-  $("peer").textContent = c.name;
+  $("peer").textContent = (passes()[current] ? "🔒 " : "🔓 ") + c.name;
+  $("pass").placeholder = passes()[current] ? "Secret passphrase is set" : "Secret passphrase (8+ characters)";
+  $("unset").hidden = !passes()[current];
+  $("badge").textContent = passes()[current] ? "🔒 Zero-knowledge lock: text, voice and calls" : "🔓 Passphrase lock off";
   $("log").replaceChildren(...c.msgs.slice().sort((a, b) => a.at - b.at).map(m => {
     const d = document.createElement("div"); d.className = "msg" + (m.own ? " own" : ""); d.textContent = m.text;
     const pic = /^\[photo\] ([0-9a-f]{32}) ([A-Za-z0-9+/=]{44})$/.exec(m.text);
     if (pic) { d.textContent = ""; const img = new Image(); img.alt = "Photo"; img.onload = () => { $("log").scrollTop = $("log").scrollHeight; }; photo(pic[1], pic[2]).then(u => { img.src = u; }, x => { img.alt = x.message; }); d.append(img); }
-    const s = document.createElement("small"); s.textContent = new Date(m.at * 1000).toLocaleString() + (m.own ? " · " + m.state : ""); d.append(s); if (m.voice && m.mid) d.prepend(button("▶ Play ", () => playVoice(+current, m))); return d;
+    const s = document.createElement("small"); s.textContent = (m.locked ? "🔒 " : "") + new Date(m.at * 1000).toLocaleString() + (m.own ? " · " + m.state : ""); d.append(s); if (m.voice && m.mid) d.prepend(button("▶ Play ", () => playVoice(+current, m))); return d;
   }));
   $("log").scrollTop = $("log").scrollHeight;
   const last = Math.max(0, ...c.msgs.filter(m => m.state === "new").map(m => m.mid));
@@ -203,6 +210,7 @@ function render() {
 async function start() {
   if (!S.sign) return;
   keys = await hydrate(S);
+  for (const pass of Object.values(passes())) { audioKey(pass); customSeal(pass, "x"); }
   if (S.uid) connect();
 }
 async function auth(register) {
@@ -227,20 +235,41 @@ $("login").onclick = () => auth(false);
 $("add").onclick = () => { if (!ready) return note("Not connected yet"); send(K.OK, OP.SEARCH, 0, 0, 0, 0, $("find").value.trim()); $("find").value = ""; };
 $("notify").onclick = enableNotifications;
 document.addEventListener("pointerdown", () => speaker(), { once: true });
+$("lock").onclick = async () => {
+  const value = $("pass").value;
+  if (value.length < 8 || te.encode(value).length > 64) return note("Use 8 to 64 characters");
+  $("pass").value = ""; await setPass(current, value); note("Text, photos, voice notes and calls in this chat are now passphrase-locked");
+};
+$("unset").onclick = () => { if (confirm("Remove the passphrase? New messages will not be double encrypted.")) setPass(current, ""); };
 $("call").onclick = startCall;
 $("answer").onclick = answerCall;
 $("hangup").onclick = () => endCall(true);
 $("back").onclick = () => { current = 0; render(); };
-function sendText(peer, text) {
+const passes = () => JSON.parse(localStorage.getItem("pc-pass") || "{}");
+const LOCKED = "🔒 Locked message: enter the secret passphrase";
+async function unlock(m, pass) {
+  if (!pass) return;
+  try { m.text = await customOpen(pass, m.wire); m.locked = true; } catch { m.text = "🔒 Wrong secret passphrase"; }
+}
+async function setPass(peer, pass) {
+  const all = passes();
+  if (pass) { all[peer] = pass; await Promise.all([audioKey(pass), customSeal(pass, "x")]); } else delete all[peer];
+  localStorage.setItem("pc-pass", JSON.stringify(all));
+  for (const m of S.contacts[peer].msgs) if (!m.own && m.wire && !m.locked) await unlock(m, pass);
+  save(); render();
+}
+async function sendText(peer, text) {
   const c = S.contacts[peer];
   if (!text || !c) return false;
-  if (te.encode(text).length > 480) { note("Message is over 480 bytes"); return false; }
+  const pass = passes()[peer];
+  if (te.encode(text).length > (pass ? 310 : 480)) { note("Message is over " + (pass ? 310 : 480) + " bytes"); return false; }
   const m = { local: new DataView(rand(4).buffer).getUint32(0) || 1, own: true, text, at: Math.floor(Date.now() / 1000), state: "sending" };
+  if (pass) { m.wire = await customSeal(pass, text); m.locked = true; }
   c.msgs.push(m); save(); render();
   if (ready) send(K.KEY, OP.TEXT, peer, 0, m.local, 67);
   return true;
 }
-$("send").onclick = () => { if (sendText(+current, $("text").value.trim())) $("text").value = ""; };
+$("send").onclick = async () => { const box = $("text"), value = box.value; if (await sendText(+current, value.trim()) && box.value === value) box.value = ""; };
 $("export").onclick = () => {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(S)], { type: "application/json" }));

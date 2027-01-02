@@ -51,7 +51,7 @@ async function startMic(c) {
     if (call !== c || c.state !== "active" || !c.session) return;
     const frame = encodeFrame(state, c.muted ? new Float32Array(640) : pcm), seq = ++c.seq;
     chain = chain.then(async () => {
-      const data = await gcm(true, await directionKey(c, true, seq), 34, S.uid, c.peer, c.id, frame, seq);
+      const data = await gcm(true, await directionKey(c, true, seq), 34, S.uid, c.peer, c.id, frame, seq, cat(c.prefix, u32(seq, 0)));
       if (call === c) send(34, 11, c.peer, c.id, seq, 0, "", data);
     }).catch(x => note(x.message));
   });
@@ -63,10 +63,12 @@ let upload = null;
 async function sendVoice(peer, m, key, envelope, epochUsed) {
   const bytes = recordings.get(m.local), total = Math.ceil(bytes.length / 1296);
   const job = upload = { local: m.local, acked: 0, wake() {}, error: null };
+  const pass = passes()[peer], chunkKey = await mixKey(pass, key);
+  m.locked = !!pass; save();
   for (let next = 0; job.acked < total;) {
     while (next < total && next - job.acked < 4) {
       const index = (next | (next === total - 1 ? 0x80000000 : 0)) >>> 0;
-      send(33, 8, peer, next, m.local, 0, "", await gcm(true, key, 72, S.uid, peer, m.local, bytes.slice(next * 1296, (next + 1) * 1296), index));
+      send(33, 8, peer, next, m.local, 0, "", await gcm(true, chunkKey, 72, S.uid, peer, m.local, bytes.slice(next * 1296, (next + 1) * 1296), index));
       next++;
     }
     await new Promise((done, fail) => {
@@ -111,6 +113,7 @@ function renderCall() {
   if (!call) return;
   el("callinfo").textContent = (S.contacts[call.peer]?.name || "") + ": " + call.state;
   el("answer").hidden = call.state !== "incoming";
+  el("calllock").textContent = passes()[call.peer] ? "🔒 Passphrase-locked call" : "🔓 Standard encryption only";
 }
 function endCall(tell) {
   if (!call) return;
@@ -160,19 +163,21 @@ async function voicePacket(p) {
     if (!c || p.id !== c.id || p.peer !== c.peer || !c.own) return true;
     const point = p.data.slice(0, 65);
     if (b64(await helloMac(c, c.peer, S.uid, point)) !== b64(p.data.slice(65))) { note("Call security check failed"); endCall(true); return true; }
-    c.session = await messageKey(c.own.priv, point, c.friend, 34, Math.min(S.uid, c.peer), Math.max(S.uid, c.peer), c.id, 0);
+    c.locked = !!passes()[c.peer]; c.heard = false; c.bad = 0; c.prefix ||= rand(4);
+    c.session = await mixKey(passes()[c.peer], await messageKey(c.own.priv, point, c.friend, 34, Math.min(S.uid, c.peer), Math.max(S.uid, c.peer), c.id, 0));
   } else if (p.kind === 34) {
     const c = call;
     if (!c?.session || p.id !== c.id || p.peer !== c.peer) return true;
     try {
       const frame = await gcm(false, await directionKey(c, false, p.local), 34, c.peer, S.uid, c.id, p.data, p.local);
+      c.heard = true;
       const a = speaker();
       if (playAt > a.currentTime + 0.4) return true;
       playAt = Math.max(playAt, a.currentTime + 0.08);
       // mode 0x57 is the device's weak-link mode: the same 640 samples cover 30 ms
       const src = playSamples(decodeFrame(frame), frame[3] === 0x57 ? 64000 / 3 : 32000);
       src.start(playAt); playAt += src.buffer.duration;
-    } catch { /* a damaged audio frame is dropped */ }
+    } catch { if (!c.heard && ++c.bad === 25) note(c.locked ? "Passphrase mismatch: cannot decrypt this call" : "Cannot decrypt: the other side may have a passphrase set"); }
   } else if (p.kind === 18) { if (waiter?.mid === p.id) waiter.done(p); }
   else if (p.kind === K.ERROR && p.op === 15) waiter?.fail(new Error(td.decode(p.data)));
   else if (p.kind === K.ERROR && p.op === 12) return true;
@@ -200,11 +205,17 @@ async function playVoice(peer, m) {
       let data = p.data;
       if (!i) ({ key, rest: data } = await openEnvelope(p.aux >>> 27 & 6, p.op, from, to, p.local, friend, data));
       const index = (i | (i + 1 === total ? 0x80000000 : 0)) >>> 0;
-      parts.push(await gcm(false, key, p.op + 64, from, to, p.local, data, index));
+      const open = k => gcm(false, k, p.op + 64, from, to, p.local, data, index);
+      const pass = passes()[peer];
+      if (!i && pass) {
+        const locked = await mixKey(pass, key);
+        try { parts.push(await open(locked)); key = locked; m.locked = true; continue; } catch { m.locked = false; }
+      }
+      parts.push(await open(key).catch(() => { throw new Error("Cannot decrypt this audio: check the secret passphrase"); }));
     }
     const bytes = cat(...parts), samples = new Float32Array(bytes.length / 324 * 640);
     for (let i = 0; i < bytes.length / 324; i++) samples.set(decodeFrame(bytes.subarray(i * 324, i * 324 + 324)), i * 640);
-    playSamples(samples, 32000).start(); note("");
+    playSamples(samples, 32000).start(); note(m.locked ? "" : "This voice note was not passphrase-locked"); save(); render();
   } catch (x) { note(x.message); }
   finally { waiter = null; }
 }
