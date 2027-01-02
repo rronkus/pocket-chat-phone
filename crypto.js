@@ -66,13 +66,13 @@ async function gcm(seal, key, type, from, to, local, data, index = 0, nonce = nu
 }
 // CUSTOM1 layer: PBKDF2-HMAC-SHA256 (100000) + AES-256-GCM, base64(salt16 | iv12 | ciphertext | tag16)
 const derived = new Map(), sendSalts = new Map();
-async function customKey(pass, salt) {
-  const id = pass + "\n" + b64(salt);
-  if (!derived.has(id)) {
-    const base = await crypto.subtle.importKey("raw", te.encode(pass), "PBKDF2", false, ["deriveKey"]);
-    derived.set(id, await crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 100000 }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]));
-  }
-  return derived.get(id);
+async function subkey(pass, label) {
+  const k = await crypto.subtle.importKey("raw", te.encode(pass), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, te.encode(label)));
+}
+async function customKey(pass) {
+  if (!derived.has(pass)) derived.set(pass, await crypto.subtle.importKey("raw", await subkey(pass, "PocketOS text"), "AES-GCM", false, ["encrypt", "decrypt"]));
+  return derived.get(pass);
 }
 async function customSeal(pass, text) {
   if (!sendSalts.has(pass)) sendSalts.set(pass, rand(16));
@@ -89,11 +89,7 @@ async function customOpen(pass, wire) {
 // The audio key is derived once per passphrase and cached as a CryptoKey.
 const audioKeys = new Map();
 function audioKey(pass) {
-  if (!audioKeys.has(pass)) audioKeys.set(pass, (async () => {
-    const base = await crypto.subtle.importKey("raw", te.encode(pass), "PBKDF2", false, ["deriveBits"]);
-    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: te.encode("PocketOS audio 1"), iterations: 100000 }, base, 256);
-    return crypto.subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  })());
+  if (!audioKeys.has(pass)) audioKeys.set(pass, subkey(pass, "PocketOS audio").then(bits => crypto.subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"])));
   return audioKeys.get(pass);
 }
 const mixKey = async (pass, key) => pass ? new Uint8Array(await crypto.subtle.sign("HMAC", await audioKey(pass), key)) : key;
