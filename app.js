@@ -250,7 +250,7 @@ const passes = () => new Proxy({}, { get: () => secretKey() });
 const LOCKED = "🔒 Locked message: open your pairing link";
 async function unlock(m, pass) {
   if (!pass) return;
-  try { m.text = await customOpen(pass, m.wire); m.locked = true; } catch { m.text = "🔒 Wrong key"; }
+  try { m.text = await customOpen(pass, m.wire); m.locked = true; if (usesOld()) note("Your Cardputer is running an older encrypted build"); } catch { m.text = "🔒 Wrong key: run the script again and open its key link"; }
 }
 async function sendText(peer, text) {
   const c = S.contacts[peer];
